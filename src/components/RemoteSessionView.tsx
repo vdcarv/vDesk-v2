@@ -906,6 +906,8 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                       { label: 'Alt + F4 (Fechar)', combo: 'alt_f4' as const },
                       { label: 'Ctrl + Shift + Esc', combo: 'task_mgr' as const },
                       { label: 'Ctrl + Alt + Del', combo: 'ctrl_alt_del' as const },
+                      { label: 'Trocar Usuário', combo: 'switch_user' as const },
+                      { label: 'Bloquear Tela (Win+L)', combo: 'win_l' as const },
                     ].map((s) => (
                       <button
                         key={s.combo}

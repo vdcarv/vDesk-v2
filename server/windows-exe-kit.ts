@@ -445,25 +445,40 @@ namespace VDeskStationInstaller
             string psCmd =
                 "$ErrorActionPreference = 'Continue';\\n" +
                 "try {\\n" +
+                "  Start-Process schtasks.exe -ArgumentList '/End /TN \\"vDeskEstacao\\"' -Wait -WindowStyle Hidden -ErrorAction SilentlyContinue | Out-Null;\\n" +
                 "  Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -like 'vdesk-*' } | Stop-Process -Force -ErrorAction SilentlyContinue;\\n" +
                 "  $procs = Get-WmiObject Win32_Process -Filter \\"Name='node.exe'\\" -ErrorAction SilentlyContinue;\\n" +
                 "  foreach ($pr in $procs) { if ($pr.CommandLine -and ($pr.CommandLine -like '*vdesk-agent.cjs*' -or $pr.CommandLine -like '*agent.cjs*')) { $pr.Terminate() | Out-Null } }\\n" +
                 "  Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { $_.TaskName -like '*Acessa*' } | ForEach-Object { Stop-ScheduledTask -TaskName $_.TaskName -ErrorAction SilentlyContinue; Unregister-ScheduledTask -TaskName $_.TaskName -Confirm:$false -ErrorAction SilentlyContinue };\\n" +
                 "  Start-Sleep -Milliseconds 350;\\n" +
                 "} catch {}\\n" +
+                "try {\\n" +
+                "  $polPath = 'HKLM:\\\\SOFTWARE\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Policies\\\\System';\\n" +
+                "  if (-not (Test-Path $polPath)) { New-Item -Path $polPath -Force | Out-Null }\\n" +
+                "  Set-ItemProperty -Path $polPath -Name 'SoftwareSASGeneration' -Value 3 -Type DWord -Force;\\n" +
+                "} catch {}\\n" +
                 "$vbs = '" + vbsPath.Replace("'", "''") + "';\\n" +
                 "$trCmd = 'wscript.exe \\"' + $vbs + '\\"';\\n" +
                 "$trEsc = $trCmd.Replace('\\"', '\\\\\\"');\\n" +
                 "$taskOk = $false;\\n" +
-                "$p1 = Start-Process schtasks.exe -ArgumentList ('/Create /TN \\"vDeskEstacao\\" /TR \\"' + $trEsc + '\\" /SC ONLOGON /RL HIGHEST /F') -Wait -PassThru -WindowStyle Hidden;\\n" +
-                "if ($p1.ExitCode -eq 0) { $taskOk = $true } else {\\n" +
-                "  $p2 = Start-Process schtasks.exe -ArgumentList ('/Create /TN \\"vDeskEstacao\\" /TR \\"' + $trEsc + '\\" /SC ONLOGON /F') -Wait -PassThru -WindowStyle Hidden;\\n" +
-                "  if ($p2.ExitCode -eq 0) { $taskOk = $true }\\n" +
+                "$pSys = Start-Process schtasks.exe -ArgumentList ('/Create /TN \\"vDeskEstacao\\" /TR \\"' + $trEsc + '\\" /SC ONSTART /RU SYSTEM /RL HIGHEST /F') -Wait -PassThru -WindowStyle Hidden;\\n" +
+                "if ($pSys.ExitCode -eq 0) { $taskOk = $true } else {\\n" +
+                "  $p1 = Start-Process schtasks.exe -ArgumentList ('/Create /TN \\"vDeskEstacao\\" /TR \\"' + $trEsc + '\\" /SC ONLOGON /RL HIGHEST /F') -Wait -PassThru -WindowStyle Hidden;\\n" +
+                "  if ($p1.ExitCode -eq 0) { $taskOk = $true } else {\\n" +
+                "    $p2 = Start-Process schtasks.exe -ArgumentList ('/Create /TN \\"vDeskEstacao\\" /TR \\"' + $trEsc + '\\" /SC ONLOGON /F') -Wait -PassThru -WindowStyle Hidden;\\n" +
+                "    if ($p2.ExitCode -eq 0) { $taskOk = $true }\\n" +
+                "  }\\n" +
+                "}\\n" +
+                "if ($taskOk) {\\n" +
+                "  try {\\n" +
+                "    $stSet = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -Hidden -ErrorAction Stop;\\n" +
+                "    Set-ScheduledTask -TaskName 'vDeskEstacao' -Settings $stSet -ErrorAction Stop | Out-Null;\\n" +
+                "  } catch {}\\n" +
                 "}\\n" +
                 "try {\\n" +
-                "  if ($taskOk) {\\n" +
-                "    Remove-ItemProperty -Path 'HKCU:\\\\Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Run' -Name 'vDeskEstacao' -ErrorAction SilentlyContinue;\\n" +
-                "  } else {\\n" +
+                "  Remove-ItemProperty -Path 'HKCU:\\\\Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Run' -Name 'vDeskEstacao' -ErrorAction SilentlyContinue;\\n" +
+                "  Remove-ItemProperty -Path 'HKLM:\\\\Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Run' -Name 'vDeskEstacao' -ErrorAction SilentlyContinue;\\n" +
+                "  if (-not $taskOk) {\\n" +
                 "    New-Item -Path 'HKCU:\\\\Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Run' -Force | Out-Null;\\n" +
                 "    Set-ItemProperty -Path 'HKCU:\\\\Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Run' -Name 'vDeskEstacao' -Value $trCmd;\\n" +
                 "  }\\n" +

@@ -64,6 +64,7 @@ New-Item -ItemType Directory -Force -Path (Join-Path $dir "windows") | Out-Null
 
 $ErrorActionPreference = "Continue"
 try {
+  Start-Process schtasks.exe -ArgumentList '/End /TN "vDeskEstacao"' -Wait -WindowStyle Hidden -ErrorAction SilentlyContinue | Out-Null
   Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -like "vdesk-*" } | Stop-Process -Force -ErrorAction SilentlyContinue
   Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" -ErrorAction SilentlyContinue |
     Where-Object { $_.CommandLine -like "*vdesk-agent.cjs*" -or $_.CommandLine -like "*agent.cjs*" } |
@@ -122,20 +123,37 @@ $vbsPath = Join-Path $dir "run-silent.vbs"
 [IO.File]::WriteAllText($vbsPath, $vbs, [Text.Encoding]::Default)
 
 $ErrorActionPreference = "Continue"
+try {
+  $polPath = "HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System"
+  if (-not (Test-Path $polPath)) { New-Item -Path $polPath -Force | Out-Null }
+  Set-ItemProperty -Path $polPath -Name "SoftwareSASGeneration" -Value 3 -Type DWord -Force
+} catch {}
+
 $trCmd = 'wscript.exe "' + $vbsPath + '"'
 $trEsc = $trCmd.Replace('"', '\"')
 $taskOk = $false
-$p1 = Start-Process schtasks.exe -ArgumentList ('/Create /TN "vDeskEstacao" /TR "' + $trEsc + '" /SC ONLOGON /RL HIGHEST /F') -Wait -PassThru -WindowStyle Hidden
-if ($p1.ExitCode -eq 0) {
+$pSys = Start-Process schtasks.exe -ArgumentList ('/Create /TN "vDeskEstacao" /TR "' + $trEsc + '" /SC ONSTART /RU SYSTEM /RL HIGHEST /F') -Wait -PassThru -WindowStyle Hidden
+if ($pSys.ExitCode -eq 0) {
   $taskOk = $true
 } else {
-  $p2 = Start-Process schtasks.exe -ArgumentList ('/Create /TN "vDeskEstacao" /TR "' + $trEsc + '" /SC ONLOGON /F') -Wait -PassThru -WindowStyle Hidden
-  if ($p2.ExitCode -eq 0) { $taskOk = $true }
+  $p1 = Start-Process schtasks.exe -ArgumentList ('/Create /TN "vDeskEstacao" /TR "' + $trEsc + '" /SC ONLOGON /RL HIGHEST /F') -Wait -PassThru -WindowStyle Hidden
+  if ($p1.ExitCode -eq 0) {
+    $taskOk = $true
+  } else {
+    $p2 = Start-Process schtasks.exe -ArgumentList ('/Create /TN "vDeskEstacao" /TR "' + $trEsc + '" /SC ONLOGON /F') -Wait -PassThru -WindowStyle Hidden
+    if ($p2.ExitCode -eq 0) { $taskOk = $true }
+  }
+}
+if ($taskOk) {
+  try {
+    $stSet = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -Hidden -ErrorAction Stop
+    Set-ScheduledTask -TaskName "vDeskEstacao" -Settings $stSet -ErrorAction Stop | Out-Null
+  } catch {}
 }
 try {
-  if ($taskOk) {
-    Remove-ItemProperty -Path "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run" -Name "vDeskEstacao" -ErrorAction SilentlyContinue
-  } else {
+  Remove-ItemProperty -Path "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run" -Name "vDeskEstacao" -ErrorAction SilentlyContinue
+  Remove-ItemProperty -Path "HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run" -Name "vDeskEstacao" -ErrorAction SilentlyContinue
+  if (-not $taskOk) {
     New-Item -Path "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run" -Force | Out-Null
     Set-ItemProperty -Path "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run" -Name "vDeskEstacao" -Value $trCmd
   }

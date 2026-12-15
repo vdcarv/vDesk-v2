@@ -2394,6 +2394,10 @@ namespace VDeskDesktopApp
             miAltF4.Click += delegate { SendCombo("alt_f4"); };
             ToolStripMenuItem miCad = new ToolStripMenuItem("Ctrl + Alt + Del");
             miCad.Click += delegate { SendCombo("ctrl_alt_del"); };
+            ToolStripMenuItem miSwitchUser = new ToolStripMenuItem("Trocar Usuário Windows");
+            miSwitchUser.Click += delegate { SendCombo("switch_user"); };
+            ToolStripMenuItem miWinL = new ToolStripMenuItem("Bloquear Tela (Win+L)");
+            miWinL.Click += delegate { SendCombo("win_l"); };
             ToolStripMenuItem miReboot = new ToolStripMenuItem("Reiniciar Windows (SO)");
             miReboot.ForeColor = Color.FromArgb(248, 113, 113);
             miReboot.Click += delegate
@@ -2404,7 +2408,7 @@ namespace VDeskDesktopApp
                 }
             };
             shortcutsMenu.Items.AddRange(new ToolStripItem[] {
-                miWinD, miWinE, miBrowser, miTaskMgr, miAltTab, miAltF4, miCad, new ToolStripSeparator(), miReboot
+                miWinD, miWinE, miBrowser, miTaskMgr, miAltTab, miAltF4, miCad, miSwitchUser, miWinL, new ToolStripSeparator(), miReboot
             });
 
             Button btnShortcuts = MakeToolButton("Atalhos ▾", Color.FromArgb(32, 36, 44), Color.FromArgb(52, 58, 70));

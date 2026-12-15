@@ -438,7 +438,7 @@ export const TestEndpointAgent: React.FC<TestEndpointAgentProps> = ({
             st.lastClickNote = `Tecla digitada: "${event.key}"`;
           }
         } else if (event.type === 'special_key') {
-          if (event.combo === 'win_l') st.locked = true;
+          if (event.combo === 'win_l' || event.combo === 'switch_user') st.locked = true;
           else if (event.combo === 'win_e') st.activeApp = 'explorer';
           else if (event.combo === 'win_r' || event.combo === 'ctrl_alt_del' || event.combo === 'task_mgr') {
             st.activeApp = 'terminal';

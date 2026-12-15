@@ -24,10 +24,23 @@ interface AgentConfig {
   thumbnailIntervalMs?: number;
 }
 
-const AGENT_VERSION = '1.2.0';
+const AGENT_VERSION = '1.3.0';
 const BEACON_PORT = 41234;
 const DISCOVER_MAGIC = 'VDESK_DISCOVER';
 const MAX_TRANSFER_BYTES = 20 * 1024 * 1024;
+
+function isRunningAsSystem(): boolean {
+  if (process.platform !== 'win32') return false;
+  try {
+    const uname = os.userInfo().username.toUpperCase();
+    if (uname === 'SYSTEM' || uname === 'NT AUTHORITY\\SYSTEM') return true;
+  } catch {
+    // ignore
+  }
+  return (process.env.USERNAME || '').toUpperCase() === 'SYSTEM';
+}
+
+const IS_RUNNING_AS_SYSTEM = isRunningAsSystem();
 
 function resolveAgentBaseDir(): string {
   const candidates: string[] = [];
@@ -219,17 +232,79 @@ function parseMonitorsOutput(out: string): MonitorInfo[] | null {
   }
 }
 
+function getLauncherExePath(): string | null {
+  if (process.platform !== 'win32') return null;
+  return ensureCompiledHelper(
+    'vdesk-launcher.exe',
+    'vdesk-launcher.cs',
+    NATIVE_LAUNCHER_CS,
+    ['System.dll']
+  );
+}
+
+function getCaptureExePath(): string | null {
+  if (process.platform !== 'win32') return null;
+  return ensureCompiledHelper(
+    'vdesk-capture.exe',
+    'vdesk-capture.cs',
+    NATIVE_CAPTURE_CS,
+    ['System.dll', 'System.Drawing.dll'],
+    ['/unsafe']
+  );
+}
+
+function getActiveWindowsUserAsync(): Promise<string> {
+  if (process.platform !== 'win32') {
+    return Promise.resolve(os.userInfo().username);
+  }
+  if (!IS_RUNNING_AS_SYSTEM) {
+    return Promise.resolve(os.userInfo().username);
+  }
+  const launcherExe = getLauncherExePath();
+  if (!launcherExe) {
+    return Promise.resolve('SYSTEM');
+  }
+  return new Promise((resolve) => {
+    execFile(launcherExe, ['--active-user'], { timeout: 2000, encoding: 'utf8', windowsHide: true }, (err, stdout) => {
+      if (!err && stdout) {
+        const trimmed = stdout.trim();
+        if (trimmed) {
+          resolve(trimmed);
+          return;
+        }
+      }
+      resolve('Tela de Bloqueio');
+    });
+  });
+}
+
 function detectMonitors(): MonitorInfo[] {
   if (process.platform === 'win32') {
     try {
-      const out = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', MONITOR_PS_SCRIPT], {
-        timeout: 4000,
-        encoding: 'utf8',
-      });
-      const parsed = parseMonitorsOutput(out);
-      if (parsed && parsed.length > 0) return parsed;
+      const capExe = getCaptureExePath();
+      const launcherExe = IS_RUNNING_AS_SYSTEM ? getLauncherExePath() : null;
+      if (capExe && (!IS_RUNNING_AS_SYSTEM || launcherExe)) {
+        const out = launcherExe
+          ? execFileSync(launcherExe, ['--system-console', capExe, '--monitors'], { timeout: 5000, encoding: 'utf8', windowsHide: true })
+          : execFileSync(capExe, ['--monitors'], { timeout: 5000, encoding: 'utf8', windowsHide: true });
+        const parsed = parseMonitorsOutput(out);
+        if (parsed && parsed.length > 0) return parsed;
+      }
     } catch {
       // Fallback below
+    }
+    if (!IS_RUNNING_AS_SYSTEM) {
+      try {
+        const out = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', MONITOR_PS_SCRIPT], {
+          timeout: 4000,
+          encoding: 'utf8',
+          windowsHide: true,
+        });
+        const parsed = parseMonitorsOutput(out);
+        if (parsed && parsed.length > 0) return parsed;
+      } catch {
+        // Fallback below
+      }
     }
   }
   return [{ index: 0, name: 'DISPLAY1', width: 1920, height: 1080, primary: true }];
@@ -238,10 +313,27 @@ function detectMonitors(): MonitorInfo[] {
 function detectMonitorsAsync(): Promise<MonitorInfo[] | null> {
   if (process.platform !== 'win32') return Promise.resolve(null);
   return new Promise((resolve) => {
+    const capExe = getCaptureExePath();
+    const launcherExe = IS_RUNNING_AS_SYSTEM ? getLauncherExePath() : null;
+    if (capExe && (!IS_RUNNING_AS_SYSTEM || launcherExe)) {
+      const bin = launcherExe || capExe;
+      const args = launcherExe ? ['--system-console', capExe, '--monitors'] : ['--monitors'];
+      execFile(bin, args, { timeout: 4000, encoding: 'utf8', windowsHide: true }, (err, stdout) => {
+        if (!err && stdout) {
+          const parsed = parseMonitorsOutput(stdout);
+          if (parsed && parsed.length > 0) {
+            resolve(parsed);
+            return;
+          }
+        }
+        resolve(null);
+      });
+      return;
+    }
     execFile(
       'powershell.exe',
       ['-NoProfile', '-NonInteractive', '-Command', MONITOR_PS_SCRIPT],
-      { timeout: 4000, encoding: 'utf8' },
+      { timeout: 4000, encoding: 'utf8', windowsHide: true },
       (err, stdout) => {
         if (err || !stdout) {
           resolve(null);
@@ -253,8 +345,517 @@ function detectMonitorsAsync(): Promise<MonitorInfo[] | null> {
   });
 }
 
+const NATIVE_LAUNCHER_CS = `
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+
+internal static class SessionLauncher
+{
+    [DllImport("kernel32.dll")]
+    private static extern uint WTSGetActiveConsoleSessionId();
+
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GetCurrentProcess();
+
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GetStdHandle(int nStdHandle);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetHandleInformation(IntPtr hObject, uint dwMask, uint dwFlags);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr hObject);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern uint WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetExitCodeProcess(IntPtr hProcess, out uint lpExitCode);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr CreateJobObjectW(IntPtr lpJobAttributes, IntPtr lpName);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetInformationJobObject(IntPtr hJob, int JobObjectInfoClass, IntPtr lpJobObjectInfo, uint cbJobObjectInfoLength);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool OpenProcessToken(IntPtr ProcessHandle, uint DesiredAccess, out IntPtr TokenHandle);
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool LookupPrivilegeValueW(string lpSystemName, string lpName, out LUID lpLuid);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool AdjustTokenPrivileges(IntPtr TokenHandle, bool DisableAllPrivileges, ref TOKEN_PRIVILEGES NewState, uint BufferLength, IntPtr PreviousState, IntPtr ReturnLength);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool DuplicateTokenEx(IntPtr hExistingToken, uint dwDesiredAccess, IntPtr lpTokenAttributes, int ImpersonationLevel, int TokenType, out IntPtr phNewToken);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool SetTokenInformation(IntPtr TokenHandle, int TokenInformationClass, ref uint TokenInformation, int TokenInformationLength);
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool CreateProcessAsUserW(
+        IntPtr hToken,
+        string lpApplicationName,
+        StringBuilder lpCommandLine,
+        IntPtr lpProcessAttributes,
+        IntPtr lpThreadAttributes,
+        bool bInheritHandles,
+        uint dwCreationFlags,
+        IntPtr lpEnvironment,
+        string lpCurrentDirectory,
+        ref STARTUPINFO lpStartupInfo,
+        out PROCESS_INFORMATION lpProcessInformation);
+
+    [DllImport("userenv.dll", SetLastError = true)]
+    private static extern bool CreateEnvironmentBlock(out IntPtr lpEnvironment, IntPtr hToken, bool bInherit);
+
+    [DllImport("userenv.dll", SetLastError = true)]
+    private static extern bool DestroyEnvironmentBlock(IntPtr lpEnvironment);
+
+    [DllImport("wtsapi32.dll", SetLastError = true)]
+    private static extern bool WTSQueryUserToken(uint SessionId, out IntPtr phToken);
+
+    [DllImport("wtsapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool WTSQuerySessionInformationW(IntPtr hServer, uint SessionId, int WTSInfoClass, out IntPtr ppBuffer, out int pBytesReturned);
+
+    [DllImport("wtsapi32.dll", SetLastError = true)]
+    private static extern bool WTSEnumerateSessionsW(IntPtr hServer, int Reserved, int Version, out IntPtr ppSessionInfo, out int pCount);
+
+    [DllImport("wtsapi32.dll")]
+    private static extern void WTSFreeMemory(IntPtr pMemory);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct LUID { public uint LowPart; public int HighPart; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct LUID_AND_ATTRIBUTES { public LUID Luid; public uint Attributes; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct TOKEN_PRIVILEGES
+    {
+        public uint PrivilegeCount;
+        public LUID_AND_ATTRIBUTES Privileges;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct STARTUPINFO
+    {
+        public int cb;
+        public string lpReserved;
+        public string lpDesktop;
+        public string lpTitle;
+        public int dwX;
+        public int dwY;
+        public int dwXSize;
+        public int dwYSize;
+        public int dwXCountChars;
+        public int dwYCountChars;
+        public int dwFillAttribute;
+        public uint dwFlags;
+        public short wShowWindow;
+        public short cbReserved2;
+        public IntPtr lpReserved2;
+        public IntPtr hStdInput;
+        public IntPtr hStdOutput;
+        public IntPtr hStdError;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PROCESS_INFORMATION
+    {
+        public IntPtr hProcess;
+        public IntPtr hThread;
+        public uint dwProcessId;
+        public uint dwThreadId;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct WTS_SESSION_INFO
+    {
+        public uint SessionId;
+        public IntPtr pWinStationName;
+        public int State;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct JOBOBJECT_BASIC_LIMIT_INFORMATION
+    {
+        public long PerProcessUserTimeLimit;
+        public long PerJobUserTimeLimit;
+        public uint LimitFlags;
+        public UIntPtr MinimumWorkingSetSize;
+        public UIntPtr MaximumWorkingSetSize;
+        public uint ActiveProcessLimit;
+        public UIntPtr Affinity;
+        public uint PriorityClass;
+        public uint SchedulingClass;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct IO_COUNTERS
+    {
+        public ulong ReadOperationCount;
+        public ulong WriteOperationCount;
+        public ulong OtherOperationCount;
+        public ulong ReadTransferCount;
+        public ulong WriteTransferCount;
+        public ulong OtherTransferCount;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+    {
+        public JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimitInformation;
+        public IO_COUNTERS IoInfo;
+        public UIntPtr ProcessMemoryLimit;
+        public UIntPtr JobMemoryLimit;
+        public UIntPtr PeakProcessMemoryUsed;
+        public UIntPtr PeakJobMemoryUsed;
+    }
+
+    private const uint MAXIMUM_ALLOWED = 0x02000000;
+    private const uint TOKEN_ADJUST_PRIVILEGES = 0x0020;
+    private const uint TOKEN_QUERY = 0x0008;
+    private const uint SE_PRIVILEGE_ENABLED = 0x00000002;
+    private const uint STARTF_USESHOWWINDOW = 0x00000001;
+    private const uint STARTF_USESTDHANDLES = 0x00000100;
+    private const uint CREATE_NO_WINDOW = 0x08000000;
+    private const uint CREATE_UNICODE_ENVIRONMENT = 0x00000400;
+    private const uint NORMAL_PRIORITY_CLASS = 0x00000020;
+    private const uint INFINITE = 0xFFFFFFFF;
+
+    private static void EnablePrivilege(IntPtr hToken, string privName)
+    {
+        try
+        {
+            LUID luid;
+            if (LookupPrivilegeValueW(null, privName, out luid))
+            {
+                TOKEN_PRIVILEGES tp = new TOKEN_PRIVILEGES();
+                tp.PrivilegeCount = 1;
+                tp.Privileges.Luid = luid;
+                tp.Privileges.Attributes = SE_PRIVILEGE_ENABLED;
+                AdjustTokenPrivileges(hToken, false, ref tp, 0, IntPtr.Zero, IntPtr.Zero);
+            }
+        }
+        catch { }
+    }
+
+    private static uint GetTargetSessionId()
+    {
+        uint sess = WTSGetActiveConsoleSessionId();
+        if (sess != 0xFFFFFFFF) return sess;
+
+        IntPtr pInfo = IntPtr.Zero;
+        int count = 0;
+        try
+        {
+            if (WTSEnumerateSessionsW(IntPtr.Zero, 0, 1, out pInfo, out count) && pInfo != IntPtr.Zero)
+            {
+                int sz = Marshal.SizeOf(typeof(WTS_SESSION_INFO));
+                for (int i = 0; i < count; i++)
+                {
+                    IntPtr ptr = new IntPtr(pInfo.ToInt64() + (long)i * sz);
+                    WTS_SESSION_INFO si = (WTS_SESSION_INFO)Marshal.PtrToStructure(ptr, typeof(WTS_SESSION_INFO));
+                    if (si.SessionId != 0 && si.State == 0) return si.SessionId;
+                }
+                for (int i = 0; i < count; i++)
+                {
+                    IntPtr ptr = new IntPtr(pInfo.ToInt64() + (long)i * sz);
+                    WTS_SESSION_INFO si = (WTS_SESSION_INFO)Marshal.PtrToStructure(ptr, typeof(WTS_SESSION_INFO));
+                    if (si.SessionId != 0 && (si.State == 1 || si.State == 4)) return si.SessionId;
+                }
+            }
+        }
+        catch { }
+        finally
+        {
+            if (pInfo != IntPtr.Zero) WTSFreeMemory(pInfo);
+        }
+        return 1;
+    }
+
+    private static string QueryWtsString(uint sessionId, int infoClass)
+    {
+        IntPtr buf = IntPtr.Zero;
+        int bytes = 0;
+        try
+        {
+            if (WTSQuerySessionInformationW(IntPtr.Zero, sessionId, infoClass, out buf, out bytes) && buf != IntPtr.Zero && bytes > 2)
+            {
+                return (Marshal.PtrToStringUni(buf) ?? "").Trim();
+            }
+        }
+        catch { }
+        finally
+        {
+            if (buf != IntPtr.Zero) WTSFreeMemory(buf);
+        }
+        return "";
+    }
+
+    private static int PrintActiveUser()
+    {
+        uint sess = GetTargetSessionId();
+        string user = QueryWtsString(sess, 5);
+        string domain = QueryWtsString(sess, 7);
+        if (string.IsNullOrEmpty(user))
+        {
+            Console.Out.WriteLine("Tela de Bloqueio");
+            return 0;
+        }
+        if (!string.IsNullOrEmpty(domain) && !domain.Equals(Environment.MachineName, StringComparison.OrdinalIgnoreCase))
+        {
+            Console.Out.WriteLine(domain + "\\\\" + user);
+        }
+        else
+        {
+            Console.Out.WriteLine(user);
+        }
+        return 0;
+    }
+
+    private static string QuoteArg(string arg)
+    {
+        if (arg == null) return "\\"\\"";
+        if (arg.Length > 0 && arg.IndexOfAny(new char[] { ' ', '\\t', '\\"' }) < 0) return arg;
+        StringBuilder sb = new StringBuilder();
+        sb.Append('\\"');
+        int bsCount = 0;
+        for (int i = 0; i < arg.Length; i++)
+        {
+            char c = arg[i];
+            if (c == '\\\\')
+            {
+                bsCount++;
+            }
+            else if (c == '\\"')
+            {
+                sb.Append('\\\\', bsCount * 2 + 1);
+                sb.Append('\\"');
+                bsCount = 0;
+            }
+            else
+            {
+                if (bsCount > 0) sb.Append('\\\\', bsCount);
+                bsCount = 0;
+                sb.Append(c);
+            }
+        }
+        if (bsCount > 0) sb.Append('\\\\', bsCount * 2);
+        sb.Append('\\"');
+        return sb.ToString();
+    }
+
+    private static IntPtr CreateKillOnCloseJob()
+    {
+        try
+        {
+            IntPtr hJob = CreateJobObjectW(IntPtr.Zero, IntPtr.Zero);
+            if (hJob == IntPtr.Zero) return IntPtr.Zero;
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION info = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
+            info.BasicLimitInformation.LimitFlags = 0x2000;
+            int sz = Marshal.SizeOf(typeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION));
+            IntPtr ptr = Marshal.AllocHGlobal(sz);
+            try
+            {
+                Marshal.StructureToPtr(info, ptr, false);
+                SetInformationJobObject(hJob, 9, ptr, (uint)sz);
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(ptr);
+            }
+            return hJob;
+        }
+        catch
+        {
+            return IntPtr.Zero;
+        }
+    }
+
+    private static IntPtr InheritableStdHandle(int stdId)
+    {
+        IntPtr h = GetStdHandle(stdId);
+        if (h != IntPtr.Zero && h != new IntPtr(-1))
+        {
+            try { SetHandleInformation(h, 1, 1); } catch { }
+        }
+        return h;
+    }
+
+    private static int LaunchInSession(bool asSystem, bool hideWindow, bool waitForExit, bool inheritStdio, string exePath, string[] extraArgs)
+    {
+        uint sess = GetTargetSessionId();
+        IntPtr hSourceToken = IntPtr.Zero;
+        IntPtr hDupToken = IntPtr.Zero;
+        IntPtr envBlock = IntPtr.Zero;
+        IntPtr hJob = IntPtr.Zero;
+
+        try
+        {
+            if (asSystem)
+            {
+                IntPtr hProcTok = IntPtr.Zero;
+                if (!OpenProcessToken(GetCurrentProcess(), MAXIMUM_ALLOWED | TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, out hProcTok))
+                {
+                    return 2;
+                }
+                EnablePrivilege(hProcTok, "SeTcbPrivilege");
+                EnablePrivilege(hProcTok, "SeAssignPrimaryTokenPrivilege");
+                EnablePrivilege(hProcTok, "SeIncreaseQuotaPrivilege");
+                hSourceToken = hProcTok;
+                if (!DuplicateTokenEx(hSourceToken, MAXIMUM_ALLOWED, IntPtr.Zero, 2, 1, out hDupToken))
+                {
+                    return 2;
+                }
+                if (!SetTokenInformation(hDupToken, 12, ref sess, 4))
+                {
+                    return 2;
+                }
+            }
+            else
+            {
+                if (!WTSQueryUserToken(sess, out hSourceToken) || hSourceToken == IntPtr.Zero)
+                {
+                    return 3;
+                }
+                if (!DuplicateTokenEx(hSourceToken, MAXIMUM_ALLOWED, IntPtr.Zero, 2, 1, out hDupToken))
+                {
+                    return 3;
+                }
+            }
+
+            CreateEnvironmentBlock(out envBlock, hDupToken, false);
+
+            StringBuilder cmd = new StringBuilder();
+            cmd.Append(QuoteArg(exePath));
+            if (extraArgs != null)
+            {
+                for (int i = 0; i < extraArgs.Length; i++)
+                {
+                    cmd.Append(' ');
+                    cmd.Append(QuoteArg(extraArgs[i]));
+                }
+            }
+
+            STARTUPINFO si = new STARTUPINFO();
+            si.cb = Marshal.SizeOf(typeof(STARTUPINFO));
+            si.lpDesktop = "winsta0\\\\default";
+            si.dwFlags = STARTF_USESHOWWINDOW;
+            si.wShowWindow = hideWindow ? (short)0 : (short)5;
+
+            if (inheritStdio)
+            {
+                si.dwFlags |= STARTF_USESTDHANDLES;
+                si.hStdInput = InheritableStdHandle(-10);
+                si.hStdOutput = InheritableStdHandle(-11);
+                si.hStdError = InheritableStdHandle(-12);
+            }
+
+            uint flags = CREATE_UNICODE_ENVIRONMENT | NORMAL_PRIORITY_CLASS;
+            if (hideWindow) flags |= CREATE_NO_WINDOW;
+
+            string workDir = null;
+            try
+            {
+                if (File.Exists(exePath)) workDir = Path.GetDirectoryName(exePath);
+            }
+            catch { }
+            if (string.IsNullOrEmpty(workDir)) workDir = Environment.SystemDirectory;
+
+            PROCESS_INFORMATION pi;
+            if (!CreateProcessAsUserW(hDupToken, null, cmd, IntPtr.Zero, IntPtr.Zero, inheritStdio, flags, envBlock, workDir, ref si, out pi))
+            {
+                return 4;
+            }
+
+            try
+            {
+                if (waitForExit)
+                {
+                    hJob = CreateKillOnCloseJob();
+                    if (hJob != IntPtr.Zero)
+                    {
+                        try { AssignProcessToJobObject(hJob, pi.hProcess); } catch { }
+                    }
+                    WaitForSingleObject(pi.hProcess, INFINITE);
+                    uint exitCode = 0;
+                    GetExitCodeProcess(pi.hProcess, out exitCode);
+                    return unchecked((int)exitCode);
+                }
+                return 0;
+            }
+            finally
+            {
+                if (pi.hThread != IntPtr.Zero) CloseHandle(pi.hThread);
+                if (pi.hProcess != IntPtr.Zero) CloseHandle(pi.hProcess);
+            }
+        }
+        finally
+        {
+            if (hJob != IntPtr.Zero) CloseHandle(hJob);
+            if (envBlock != IntPtr.Zero) DestroyEnvironmentBlock(envBlock);
+            if (hDupToken != IntPtr.Zero) CloseHandle(hDupToken);
+            if (hSourceToken != IntPtr.Zero) CloseHandle(hSourceToken);
+        }
+    }
+
+    private static int Main(string[] args)
+    {
+        Console.OutputEncoding = Encoding.UTF8;
+        if (args == null || args.Length == 0) return 1;
+
+        string mode = args[0];
+        if (mode == "--active-user")
+        {
+            return PrintActiveUser();
+        }
+        if (args.Length < 2) return 1;
+
+        string target = args[1];
+        string[] rest = new string[Math.Max(0, args.Length - 2)];
+        if (rest.Length > 0) Array.Copy(args, 2, rest, 0, rest.Length);
+
+        if (mode == "--system-console")
+        {
+            return LaunchInSession(true, true, true, true, target, rest);
+        }
+        if (mode == "--system-gui")
+        {
+            return LaunchInSession(true, false, true, true, target, rest);
+        }
+        if (mode == "--user-gui")
+        {
+            return LaunchInSession(false, false, true, true, target, rest);
+        }
+        if (mode == "--user-launch")
+        {
+            string lower = target.ToLowerInvariant();
+            bool isExeOrScript = lower.EndsWith(".exe") || lower.EndsWith(".bat") || lower.EndsWith(".cmd");
+            if (!isExeOrScript && rest.Length == 0)
+            {
+                string cmdExe = Path.Combine(Environment.SystemDirectory, "cmd.exe");
+                return LaunchInSession(false, true, false, false, cmdExe, new string[] { "/c", "start", "", target });
+            }
+            bool hide = lower.EndsWith("powershell.exe") || lower.EndsWith("cmd.exe");
+            return LaunchInSession(false, hide, false, false, target, rest);
+        }
+        return 1;
+    }
+}
+`;
+
 const NATIVE_CAPTURE_CS = `
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
@@ -262,7 +863,6 @@ using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
-using System.Windows.Forms;
 
 internal static class CaptureHelper
 {
@@ -275,6 +875,9 @@ internal static class CaptureHelper
     [DllImport("user32.dll")]
     private static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
 
+    [DllImport("user32.dll")]
+    private static extern int GetSystemMetrics(int nIndex);
+
     [DllImport("gdi32.dll")]
     private static extern bool BitBlt(IntPtr hdcDest, int nXDest, int nYDest, int nWidth, int nHeight, IntPtr hdcSrc, int nXSrc, int nYSrc, int dwRop);
 
@@ -283,6 +886,12 @@ internal static class CaptureHelper
 
     [DllImport("user32.dll")]
     private static extern bool GetCursorInfo(ref CURSORINFO pci);
+
+    [DllImport("user32.dll")]
+    private static extern bool GetCursorPos(out POINT lpPoint);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr LoadCursor(IntPtr hInstance, IntPtr lpCursorName);
 
     [DllImport("user32.dll")]
     private static extern IntPtr CopyIcon(IntPtr hIcon);
@@ -296,8 +905,58 @@ internal static class CaptureHelper
     [DllImport("user32.dll")]
     private static extern bool DestroyIcon(IntPtr hIcon);
 
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern IntPtr OpenInputDesktop(uint dwFlags, bool fInherit, uint dwDesiredAccess);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool SetThreadDesktop(IntPtr hDesktop);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool CloseDesktop(IntPtr hDesktop);
+
+    [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+    private static extern bool GetUserObjectInformation(IntPtr hObj, int nIndex, StringBuilder pvInfo, int nLength, out int lpnLengthNeeded);
+
+    [DllImport("kernel32.dll")]
+    private static extern uint WTSGetActiveConsoleSessionId();
+
+    [DllImport("kernel32.dll")]
+    private static extern uint GetCurrentProcessId();
+
+    [DllImport("kernel32.dll")]
+    private static extern bool ProcessIdToSessionId(uint dwProcessId, out uint pSessionId);
+
+    private delegate bool MonitorEnumProc(IntPtr hMonitor, IntPtr hdcMonitor, ref RECT lprcMonitor, IntPtr dwData);
+
+    [DllImport("user32.dll")]
+    private static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr lprcClip, MonitorEnumProc lpfnEnum, IntPtr dwData);
+
+    [DllImport("user32.dll", CharSet = CharSet.Auto)]
+    private static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFOEX lpmi);
+
     [StructLayout(LayoutKind.Sequential)]
     private struct POINT { public int X; public int Y; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Auto)]
+    private struct MONITORINFOEX
+    {
+        public int cbSize;
+        public RECT rcMonitor;
+        public RECT rcWork;
+        public uint dwFlags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
+        public string szDevice;
+    }
+
+    private sealed class MonEntry
+    {
+        public Rectangle Bounds;
+        public string DeviceName;
+        public bool Primary;
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct CURSORINFO
@@ -331,25 +990,100 @@ internal static class CaptureHelper
     private static MemoryStream cachedMs = new MemoryStream(524288);
     private static byte[] txPacketBuf = new byte[524288];
     private static readonly byte[] zeroHeader = new byte[] { 0, 0, 0, 0 };
-    private static readonly byte[] errHeader = new byte[] { 0xFF, 0xFF, 0xFF, 0xFF };
     private static EncoderParameters cachedEncParams = null;
     private static EncoderParameter cachedQualityParam = null;
     private static int cachedQualityVal = -1;
-    private static Screen[] cachedScreens = null;
+    private static MonEntry[] cachedScreens = null;
     private static int lastScreenScanTick = 0;
     private static int lastMon = -1;
     private static int lastQuality = -1;
     private static int lastScalePct = -1;
 
-    private static Screen[] GetCachedScreens()
+    private static uint mySessionId = 0;
+    private static IntPtr currentDeskHandle = IntPtr.Zero;
+    private static string currentDeskName = "";
+    private static bool isSecureDesktop = false;
+    private static bool desktopJustChanged = false;
+
+    private static void SyncDesktopAndSession()
+    {
+        uint activeSess = WTSGetActiveConsoleSessionId();
+        if (mySessionId != 0 && activeSess != 0xFFFFFFFF && activeSess != mySessionId)
+        {
+            Environment.Exit(0);
+        }
+        IntPtr hDesk = OpenInputDesktop(0, false, 0x01FF);
+        if (hDesk == IntPtr.Zero)
+        {
+            hDesk = OpenInputDesktop(0, false, 0x0141);
+        }
+        if (hDesk != IntPtr.Zero)
+        {
+            StringBuilder sb = new StringBuilder(128);
+            int needed;
+            string name = "";
+            if (GetUserObjectInformation(hDesk, 2, sb, sb.Capacity * 2, out needed))
+            {
+                name = sb.ToString();
+            }
+            if (!string.Equals(name, currentDeskName, StringComparison.OrdinalIgnoreCase) || currentDeskHandle == IntPtr.Zero)
+            {
+                if (SetThreadDesktop(hDesk))
+                {
+                    if (currentDeskHandle != IntPtr.Zero)
+                    {
+                        try { CloseDesktop(currentDeskHandle); } catch { }
+                    }
+                    currentDeskHandle = hDesk;
+                    currentDeskName = name;
+                    isSecureDesktop = !string.Equals(name, "Default", StringComparison.OrdinalIgnoreCase);
+                    desktopJustChanged = true;
+                }
+                else
+                {
+                    CloseDesktop(hDesk);
+                }
+            }
+            else
+            {
+                CloseDesktop(hDesk);
+            }
+        }
+    }
+
+    private static MonEntry[] GetCachedScreens()
     {
         int now = Environment.TickCount;
         if (cachedScreens == null || cachedScreens.Length == 0 || unchecked((uint)(now - lastScreenScanTick)) > 1500u)
         {
-            Screen[] raw = Screen.AllScreens;
-            if (raw != null && raw.Length > 1)
+            List<MonEntry> list = new List<MonEntry>();
+            try
             {
-                Array.Sort(raw, delegate(Screen a, Screen b)
+                EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, delegate(IntPtr hMon, IntPtr hdcMon, ref RECT rcMon, IntPtr data)
+                {
+                    MONITORINFOEX mi = new MONITORINFOEX();
+                    mi.cbSize = Marshal.SizeOf(typeof(MONITORINFOEX));
+                    if (GetMonitorInfo(hMon, ref mi))
+                    {
+                        MonEntry me = new MonEntry();
+                        me.Bounds = new Rectangle(
+                            mi.rcMonitor.Left,
+                            mi.rcMonitor.Top,
+                            Math.Max(1, mi.rcMonitor.Right - mi.rcMonitor.Left),
+                            Math.Max(1, mi.rcMonitor.Bottom - mi.rcMonitor.Top)
+                        );
+                        me.Primary = (mi.dwFlags & 1) != 0;
+                        me.DeviceName = mi.szDevice ?? "DISPLAY";
+                        list.Add(me);
+                    }
+                    return true;
+                }, IntPtr.Zero);
+            }
+            catch { }
+
+            if (list.Count > 1)
+            {
+                list.Sort(delegate(MonEntry a, MonEntry b)
                 {
                     if (a.Primary != b.Primary) return a.Primary ? -1 : 1;
                     int cx = a.Bounds.X.CompareTo(b.Bounds.X);
@@ -359,10 +1093,49 @@ internal static class CaptureHelper
                     return string.CompareOrdinal(a.DeviceName, b.DeviceName);
                 });
             }
-            cachedScreens = raw;
+            if (list.Count == 0)
+            {
+                MonEntry fb = new MonEntry();
+                fb.Bounds = new Rectangle(0, 0, Math.Max(640, GetSystemMetrics(0)), Math.Max(480, GetSystemMetrics(1)));
+                fb.Primary = true;
+                fb.DeviceName = "DISPLAY1";
+                list.Add(fb);
+            }
+            cachedScreens = list.ToArray();
             lastScreenScanTick = now;
         }
         return cachedScreens;
+    }
+
+    private static string EscapeJson(string s)
+    {
+        if (string.IsNullOrEmpty(s)) return "";
+        return s.Replace("\\\\", "\\\\\\\\").Replace("\\"", "\\\\\\"");
+    }
+
+    private static void PrintMonitorsJson()
+    {
+        MonEntry[] screens = GetCachedScreens();
+        StringBuilder sb = new StringBuilder();
+        sb.Append("[");
+        for (int i = 0; i < screens.Length; i++)
+        {
+            if (i > 0) sb.Append(",");
+            sb.Append("{\\"index\\":");
+            sb.Append(i);
+            sb.Append(",\\"name\\":\\"");
+            sb.Append(EscapeJson(screens[i].DeviceName));
+            sb.Append("\\",\\"width\\":");
+            sb.Append(screens[i].Bounds.Width);
+            sb.Append(",\\"height\\":");
+            sb.Append(screens[i].Bounds.Height);
+            sb.Append(",\\"primary\\":");
+            sb.Append(screens[i].Primary ? "true" : "false");
+            sb.Append("}");
+        }
+        sb.Append("]");
+        Console.Out.WriteLine(sb.ToString());
+        Console.Out.Flush();
     }
 
     private static ImageCodecInfo FindJpegCodec()
@@ -377,6 +1150,7 @@ internal static class CaptureHelper
     private static void CaptureWithBitBlt(Bitmap bmp, int srcX, int srcY, int w, int h)
     {
         IntPtr srcDc = GetDC(IntPtr.Zero);
+        if (srcDc == IntPtr.Zero) return;
         try
         {
             using (Graphics g = Graphics.FromImage(bmp))
@@ -439,7 +1213,15 @@ internal static class CaptureHelper
 
     private static void CaptureAndWriteFrame(Stream stdout, int monIdx, double scale, int quality, bool forceKeyFrame, bool allowDirty, ImageCodecInfo jpegCodec)
     {
-        Screen[] screens = GetCachedScreens();
+        SyncDesktopAndSession();
+        if (desktopJustChanged)
+        {
+            desktopJustChanged = false;
+            prevValid = false;
+            forceKeyFrame = true;
+        }
+
+        MonEntry[] screens = GetCachedScreens();
         if (screens == null || screens.Length == 0)
         {
             WriteInt32LE(stdout, -1);
@@ -467,17 +1249,20 @@ internal static class CaptureHelper
         }
 
         bool copied = false;
-        try
+        if (!isSecureDesktop)
         {
-            using (Graphics g = Graphics.FromImage(cachedCapBmp))
+            try
             {
-                g.CopyFromScreen(bounds.X, bounds.Y, 0, 0, bounds.Size, CopyPixelOperation.SourceCopy);
-                copied = true;
+                using (Graphics g = Graphics.FromImage(cachedCapBmp))
+                {
+                    g.CopyFromScreen(bounds.X, bounds.Y, 0, 0, bounds.Size, CopyPixelOperation.SourceCopy);
+                    copied = true;
+                }
             }
-        }
-        catch
-        {
-            copied = false;
+            catch
+            {
+                copied = false;
+            }
         }
 
         if (!copied)
@@ -488,9 +1273,21 @@ internal static class CaptureHelper
         CURSORINFO ci = new CURSORINFO();
         ci.cbSize = Marshal.SizeOf(typeof(CURSORINFO));
         bool hasCurInfo = GetCursorInfo(ref ci) && (ci.flags & 1) != 0 && ci.hCursor != IntPtr.Zero;
-        Point curPos = hasCurInfo ? new Point(ci.ptScreenPos.X, ci.ptScreenPos.Y) : Cursor.Position;
-        int relX = curPos.X - bounds.X;
-        int relY = curPos.Y - bounds.Y;
+        POINT fallbackPt;
+        if (!hasCurInfo)
+        {
+            if (!GetCursorPos(out fallbackPt))
+            {
+                fallbackPt.X = bounds.X;
+                fallbackPt.Y = bounds.Y;
+            }
+        }
+        else
+        {
+            fallbackPt = ci.ptScreenPos;
+        }
+        int relX = fallbackPt.X - bounds.X;
+        int relY = fallbackPt.Y - bounds.Y;
         int scalePct = (int)Math.Round(scale * 100.0);
 
         try
@@ -536,9 +1333,21 @@ internal static class CaptureHelper
                 }
                 if (!drewNativeCursor && relX >= 0 && relY >= 0 && relX < bounds.Width && relY < bounds.Height)
                 {
-                    using (Graphics gc = Graphics.FromImage(cachedCapBmp))
+                    IntPtr hArrow = LoadCursor(IntPtr.Zero, new IntPtr(32512));
+                    if (hArrow != IntPtr.Zero)
                     {
-                        Cursors.Default.Draw(gc, new Rectangle(relX, relY, 24, 24));
+                        using (Graphics gc = Graphics.FromImage(cachedCapBmp))
+                        {
+                            IntPtr hdc = gc.GetHdc();
+                            try
+                            {
+                                DrawIconEx(hdc, relX, relY, hArrow, 0, 0, 0, IntPtr.Zero, 0x0003);
+                            }
+                            finally
+                            {
+                                gc.ReleaseHdc(hdc);
+                            }
+                        }
                     }
                 }
             }
@@ -769,11 +1578,26 @@ internal static class CaptureHelper
         dst[off + 3] = (byte)((v >> 24) & 0xFF);
     }
 
-    [STAThread]
-    private static int Main()
+    private static int Main(string[] args)
     {
         try { SetProcessDPIAware(); } catch { }
+        try { ProcessIdToSessionId(GetCurrentProcessId(), out mySessionId); } catch { }
         Console.InputEncoding = Encoding.UTF8;
+        Console.OutputEncoding = Encoding.UTF8;
+        SyncDesktopAndSession();
+
+        if (args != null)
+        {
+            for (int i = 0; i < args.Length; i++)
+            {
+                if (args[i] == "--monitors")
+                {
+                    PrintMonitorsJson();
+                    return 0;
+                }
+            }
+        }
+
         ImageCodecInfo jpegCodec = FindJpegCodec();
         Stream stdout = Console.OpenStandardOutput();
 
@@ -814,12 +1638,16 @@ internal static class CaptureHelper
 
 const NATIVE_INPUT_CS = `
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Globalization;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 using System.Windows.Forms;
+using Microsoft.Win32;
 
 internal static class InputHelper
 {
@@ -845,7 +1673,66 @@ internal static class InputHelper
     private static extern uint MapVirtualKey(uint uCode, uint uMapType);
 
     [DllImport("user32.dll")]
+    private static extern short VkKeyScan(char ch);
+
+    [DllImport("user32.dll")]
     private static extern bool LockWorkStation();
+
+    [DllImport("sas.dll")]
+    private static extern void SendSAS(bool asUser);
+
+    [DllImport("wtsapi32.dll", SetLastError = true)]
+    private static extern bool WTSDisconnectSession(IntPtr hServer, uint SessionId, bool bWait);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern IntPtr OpenInputDesktop(uint dwFlags, bool fInherit, uint dwDesiredAccess);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool SetThreadDesktop(IntPtr hDesktop);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool CloseDesktop(IntPtr hDesktop);
+
+    [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+    private static extern bool GetUserObjectInformation(IntPtr hObj, int nIndex, StringBuilder pvInfo, int nLength, out int lpnLengthNeeded);
+
+    [DllImport("kernel32.dll")]
+    private static extern uint WTSGetActiveConsoleSessionId();
+
+    [DllImport("kernel32.dll")]
+    private static extern uint GetCurrentProcessId();
+
+    [DllImport("kernel32.dll")]
+    private static extern bool ProcessIdToSessionId(uint dwProcessId, out uint pSessionId);
+
+    private delegate bool MonitorEnumProc(IntPtr hMonitor, IntPtr hdcMonitor, ref RECT lprcMonitor, IntPtr dwData);
+
+    [DllImport("user32.dll")]
+    private static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr lprcClip, MonitorEnumProc lpfnEnum, IntPtr dwData);
+
+    [DllImport("user32.dll", CharSet = CharSet.Auto)]
+    private static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFOEX lpmi);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Auto)]
+    private struct MONITORINFOEX
+    {
+        public int cbSize;
+        public RECT rcMonitor;
+        public RECT rcWork;
+        public uint dwFlags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
+        public string szDevice;
+    }
+
+    private sealed class MonEntry
+    {
+        public Rectangle Bounds;
+        public string DeviceName;
+        public bool Primary;
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct MOUSEINPUT
@@ -903,8 +1790,51 @@ internal static class InputHelper
     private const uint MOUSEEVENTF_MIDDLEDOWN = 0x0020;
     private const uint MOUSEEVENTF_MIDDLEUP = 0x0040;
     private const uint MOUSEEVENTF_WHEEL = 0x0800;
-    private const uint MOUSEEVENTF_VIRTUALDESK = 0x4000;
-    private const uint MOUSEEVENTF_ABSOLUTE = 0x8000;
+
+    private static uint mySessionId = 0;
+    private static IntPtr currentDeskHandle = IntPtr.Zero;
+    private static string currentDeskName = "";
+    private static string launcherPath = "";
+
+    private static void SyncDesktopAndSession()
+    {
+        uint activeSess = WTSGetActiveConsoleSessionId();
+        if (mySessionId != 0 && activeSess != 0xFFFFFFFF && activeSess != mySessionId)
+        {
+            Environment.Exit(0);
+        }
+        IntPtr hDesk = OpenInputDesktop(0, false, 0x01FF);
+        if (hDesk != IntPtr.Zero)
+        {
+            StringBuilder sb = new StringBuilder(128);
+            int needed;
+            string name = "";
+            if (GetUserObjectInformation(hDesk, 2, sb, sb.Capacity * 2, out needed))
+            {
+                name = sb.ToString();
+            }
+            if (!string.Equals(name, currentDeskName, StringComparison.OrdinalIgnoreCase) || currentDeskHandle == IntPtr.Zero)
+            {
+                if (SetThreadDesktop(hDesk))
+                {
+                    if (currentDeskHandle != IntPtr.Zero)
+                    {
+                        try { CloseDesktop(currentDeskHandle); } catch { }
+                    }
+                    currentDeskHandle = hDesk;
+                    currentDeskName = name;
+                }
+                else
+                {
+                    CloseDesktop(hDesk);
+                }
+            }
+            else
+            {
+                CloseDesktop(hDesk);
+            }
+        }
+    }
 
     private static void SendUnicodeText(string text)
     {
@@ -928,27 +1858,114 @@ internal static class InputHelper
         SendInput((uint)inputs.Length, inputs, Marshal.SizeOf(typeof(INPUT)));
     }
 
+    private static bool IsExtendedKey(byte vk)
+    {
+        return vk == 0x21 || vk == 0x22 || vk == 0x23 || vk == 0x24 ||
+               vk == 0x25 || vk == 0x26 || vk == 0x27 || vk == 0x28 ||
+               vk == 0x2D || vk == 0x2E || vk == 0x5B || vk == 0x5C;
+    }
+
     private static void SendCombo(byte[] modifiers, byte key)
     {
         foreach (byte m in modifiers)
         {
             byte sc = (byte)MapVirtualKey(m, 0);
-            keybd_event(m, sc, 0, UIntPtr.Zero);
+            keybd_event(m, sc, IsExtendedKey(m) ? 1u : 0u, UIntPtr.Zero);
         }
         if (key != 0)
         {
             byte ksc = (byte)MapVirtualKey(key, 0);
-            keybd_event(key, ksc, 0, UIntPtr.Zero);
-            keybd_event(key, ksc, 2, UIntPtr.Zero);
+            uint ext = IsExtendedKey(key) ? 1u : 0u;
+            keybd_event(key, ksc, ext, UIntPtr.Zero);
+            keybd_event(key, ksc, ext | 2u, UIntPtr.Zero);
         }
         for (int i = modifiers.Length - 1; i >= 0; i--)
         {
             byte sc = (byte)MapVirtualKey(modifiers[i], 0);
-            keybd_event(modifiers[i], sc, 2, UIntPtr.Zero);
+            keybd_event(modifiers[i], sc, (IsExtendedKey(modifiers[i]) ? 1u : 0u) | 2u, UIntPtr.Zero);
         }
     }
 
-    private static Screen[] cachedInputScreens = null;
+    private static byte MapNamedSpecialKey(string tok)
+    {
+        if (tok == "ENTER") return 0x0D;
+        if (tok == "BACKSPACE") return 0x08;
+        if (tok == "TAB") return 0x09;
+        if (tok == "ESC") return 0x1B;
+        if (tok == "DELETE") return 0x2E;
+        if (tok == "INSERT") return 0x2D;
+        if (tok == "HOME") return 0x24;
+        if (tok == "END") return 0x23;
+        if (tok == "PGUP") return 0x21;
+        if (tok == "PGDN") return 0x22;
+        if (tok == "UP") return 0x26;
+        if (tok == "DOWN") return 0x28;
+        if (tok == "LEFT") return 0x25;
+        if (tok == "RIGHT") return 0x27;
+        if (tok == "F1") return 0x70;
+        if (tok == "F2") return 0x71;
+        if (tok == "F3") return 0x72;
+        if (tok == "F4") return 0x73;
+        if (tok == "F5") return 0x74;
+        if (tok == "F6") return 0x75;
+        if (tok == "F7") return 0x76;
+        if (tok == "F8") return 0x77;
+        if (tok == "F9") return 0x78;
+        if (tok == "F10") return 0x79;
+        if (tok == "F11") return 0x7A;
+        if (tok == "F12") return 0x7B;
+        return 0;
+    }
+
+    private static void SendMappedKeyCombo(string keyStr)
+    {
+        if (string.IsNullOrEmpty(keyStr)) return;
+        int idx = 0;
+        List<byte> mods = new List<byte>();
+        while (idx < keyStr.Length)
+        {
+            char c = keyStr[idx];
+            if (c == '^') { mods.Add(0x11); idx++; }
+            else if (c == '%') { mods.Add(0x12); idx++; }
+            else if (c == '+') { mods.Add(0x10); idx++; }
+            else break;
+        }
+        string rest = keyStr.Substring(idx);
+        if (string.IsNullOrEmpty(rest)) return;
+
+        if (rest.StartsWith("{") && rest.EndsWith("}") && rest.Length >= 3)
+        {
+            string inner = rest.Substring(1, rest.Length - 2);
+            byte specialVk = MapNamedSpecialKey(inner.ToUpperInvariant());
+            if (specialVk != 0)
+            {
+                SendCombo(mods.ToArray(), specialVk);
+                return;
+            }
+            if (inner.Length == 1) rest = inner;
+        }
+
+        if (rest.Length == 1)
+        {
+            char ch = rest[0];
+            if (mods.Count == 0)
+            {
+                SendUnicodeText(rest);
+                return;
+            }
+            short vks = VkKeyScan(ch);
+            if (vks != -1)
+            {
+                byte vk = (byte)(vks & 0xFF);
+                byte shiftState = (byte)((vks >> 8) & 0xFF);
+                if ((shiftState & 1) != 0 && !mods.Contains(0x10)) mods.Add(0x10);
+                SendCombo(mods.ToArray(), vk);
+                return;
+            }
+        }
+    }
+
+    private static MonEntry[] cachedInputScreens = null;
     private static int lastInputScreenTick = 0;
 
     private static Point MapNormalized(double nx, double ny, int monIdx)
@@ -958,10 +1975,34 @@ internal static class InputHelper
         int now = Environment.TickCount;
         if (cachedInputScreens == null || cachedInputScreens.Length == 0 || unchecked(now - lastInputScreenTick) > 1500)
         {
-            Screen[] raw = Screen.AllScreens;
-            if (raw != null && raw.Length > 1)
+            List<MonEntry> list = new List<MonEntry>();
+            try
             {
-                Array.Sort(raw, delegate(Screen a, Screen b)
+                EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, delegate(IntPtr hMon, IntPtr hdcMon, ref RECT rcMon, IntPtr data)
+                {
+                    MONITORINFOEX mi = new MONITORINFOEX();
+                    mi.cbSize = Marshal.SizeOf(typeof(MONITORINFOEX));
+                    if (GetMonitorInfo(hMon, ref mi))
+                    {
+                        MonEntry me = new MonEntry();
+                        me.Bounds = new Rectangle(
+                            mi.rcMonitor.Left,
+                            mi.rcMonitor.Top,
+                            Math.Max(1, mi.rcMonitor.Right - mi.rcMonitor.Left),
+                            Math.Max(1, mi.rcMonitor.Bottom - mi.rcMonitor.Top)
+                        );
+                        me.Primary = (mi.dwFlags & 1) != 0;
+                        me.DeviceName = mi.szDevice ?? "DISPLAY";
+                        list.Add(me);
+                    }
+                    return true;
+                }, IntPtr.Zero);
+            }
+            catch { }
+
+            if (list.Count > 1)
+            {
+                list.Sort(delegate(MonEntry a, MonEntry b)
                 {
                     if (a.Primary != b.Primary) return a.Primary ? -1 : 1;
                     int cx = a.Bounds.X.CompareTo(b.Bounds.X);
@@ -971,10 +2012,18 @@ internal static class InputHelper
                     return string.CompareOrdinal(a.DeviceName, b.DeviceName);
                 });
             }
-            cachedInputScreens = raw;
+            if (list.Count == 0)
+            {
+                MonEntry fb = new MonEntry();
+                fb.Bounds = new Rectangle(0, 0, Math.Max(640, GetSystemMetrics(0)), Math.Max(480, GetSystemMetrics(1)));
+                fb.Primary = true;
+                fb.DeviceName = "DISPLAY1";
+                list.Add(fb);
+            }
+            cachedInputScreens = list.ToArray();
             lastInputScreenTick = now;
         }
-        Screen[] screens = cachedInputScreens;
+        MonEntry[] screens = cachedInputScreens;
         if (screens == null || screens.Length == 0) return new Point(0, 0);
         if (monIdx < 0 || monIdx >= screens.Length) monIdx = 0;
         Rectangle b = screens[monIdx].Bounds;
@@ -987,11 +2036,9 @@ internal static class InputHelper
 
     private static void SendMouseAction(Point pt, uint extraFlags, uint mouseData)
     {
-        // SetCursorPos moves the hardware cursor in exact physical monitor pixels across multi-DPI screens.
         SetCursorPos(pt.X, pt.Y);
         if (extraFlags == 0)
         {
-            // Relative zero move refreshes Win32 cursor/hover state cleanly without shifting SetCursorPos coordinates.
             mouse_event(MOUSEEVENTF_MOVE, 0, 0, 0, 0);
         }
         else
@@ -1006,10 +2053,103 @@ internal static class InputHelper
         return Encoding.UTF8.GetString(Convert.FromBase64String(b64));
     }
 
-    [STAThread]
-    private static int Main()
+    private static void RunOnStaThread(ThreadStart work)
+    {
+        Thread t = new Thread(work);
+        t.SetApartmentState(ApartmentState.STA);
+        t.IsBackground = true;
+        t.Start();
+        t.Join(1200);
+    }
+
+    private static void EnsureSoftwareSasPolicy()
+    {
+        try
+        {
+            using (RegistryKey key = Registry.LocalMachine.CreateSubKey("SOFTWARE\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Policies\\\\System"))
+            {
+                if (key != null)
+                {
+                    object cur = key.GetValue("SoftwareSASGeneration");
+                    if (cur == null || Convert.ToInt32(cur) != 3)
+                    {
+                        key.SetValue("SoftwareSASGeneration", 3, RegistryValueKind.DWord);
+                    }
+                }
+            }
+        }
+        catch { }
+    }
+
+    private static void TriggerCtrlAltDel()
+    {
+        EnsureSoftwareSasPolicy();
+        try
+        {
+            SendSAS(false);
+            return;
+        }
+        catch { }
+        try
+        {
+            Process.Start(new ProcessStartInfo("taskmgr.exe") { UseShellExecute = true });
+        }
+        catch { }
+    }
+
+    private static void TriggerLockOrSwitchUser()
+    {
+        try
+        {
+            if (WTSDisconnectSession(IntPtr.Zero, 0xFFFFFFFF, false)) return;
+        }
+        catch { }
+        try
+        {
+            Process.Start(new ProcessStartInfo("tsdiscon.exe") { UseShellExecute = false, CreateNoWindow = true });
+        }
+        catch { }
+    }
+
+    private static void LaunchTarget(string app)
+    {
+        string target = app;
+        if (app == "browser") target = "https://www.google.com";
+        else if (app == "explorer") target = "explorer.exe";
+        else if (app == "terminal") target = "powershell.exe";
+        else if (app == "taskmgr") target = "taskmgr.exe";
+        else if (app == "settings") target = "ms-settings:";
+
+        if ((app == "browser" || app == "explorer") && !string.IsNullOrEmpty(launcherPath) && File.Exists(launcherPath))
+        {
+            try
+            {
+                Process p = Process.Start(new ProcessStartInfo(launcherPath, "--user-launch \\"" + target.Replace("\\"", "") + "\\"")
+                {
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                });
+                if (p != null)
+                {
+                    p.WaitForExit(1500);
+                    if (p.HasExited && p.ExitCode == 0) return;
+                }
+            }
+            catch { }
+        }
+        if (!string.IsNullOrEmpty(target))
+        {
+            Process.Start(new ProcessStartInfo(target) { UseShellExecute = true });
+        }
+    }
+
+    private static int Main(string[] args)
     {
         try { SetProcessDPIAware(); } catch { }
+        try { ProcessIdToSessionId(GetCurrentProcessId(), out mySessionId); } catch { }
+        if (args != null && args.Length > 0) launcherPath = args[0] ?? "";
+        SyncDesktopAndSession();
+
         Console.InputEncoding = Encoding.UTF8;
         Console.OutputEncoding = Encoding.UTF8;
 
@@ -1021,6 +2161,7 @@ internal static class InputHelper
             string op = p[0];
             try
             {
+                SyncDesktopAndSession();
                 if (op == "M" && p.Length >= 4)
                 {
                     double nx = double.Parse(p[1], CultureInfo.InvariantCulture);
@@ -1065,7 +2206,7 @@ internal static class InputHelper
                 else if (op == "K" && p.Length >= 2)
                 {
                     string keyStr = DecodeB64(p[1]);
-                    if (!string.IsNullOrEmpty(keyStr)) SendKeys.SendWait(keyStr);
+                    if (!string.IsNullOrEmpty(keyStr)) SendMappedKeyCombo(keyStr);
                 }
                 else if (op == "S" && p.Length >= 2)
                 {
@@ -1078,29 +2219,35 @@ internal static class InputHelper
                     else if (c == "alt_f4") SendCombo(new byte[] { 0x12 }, 0x73);
                     else if (c == "task_mgr") SendCombo(new byte[] { 0x11, 0x10 }, 0x1B);
                     else if (c == "print_screen") SendCombo(new byte[0], 0x2C);
-                    else if (c == "win_l") LockWorkStation();
-                    else if (c == "ctrl_alt_del") Process.Start(new ProcessStartInfo("taskmgr.exe") { UseShellExecute = true });
+                    else if (c == "win_l")
+                    {
+                        if (!LockWorkStation()) TriggerLockOrSwitchUser();
+                    }
+                    else if (c == "switch_user")
+                    {
+                        TriggerLockOrSwitchUser();
+                    }
+                    else if (c == "ctrl_alt_del")
+                    {
+                        TriggerCtrlAltDel();
+                    }
                 }
                 else if (op == "C" && p.Length >= 2)
                 {
                     string txt = DecodeB64(p[1]);
-                    Clipboard.SetText(txt);
+                    RunOnStaThread(delegate { try { Clipboard.SetText(txt); } catch { } });
                 }
                 else if (op == "G")
                 {
-                    string txt = Clipboard.ContainsText() ? Clipboard.GetText() : "";
+                    string txt = "";
+                    RunOnStaThread(delegate { try { txt = Clipboard.ContainsText() ? Clipboard.GetText() : ""; } catch { } });
                     Console.Out.WriteLine("CLIP:" + Convert.ToBase64String(Encoding.UTF8.GetBytes(txt)));
                     Console.Out.Flush();
                 }
                 else if (op == "L" && p.Length >= 2)
                 {
                     string app = DecodeB64(p[1]);
-                    if (app == "browser") Process.Start(new ProcessStartInfo("https://www.google.com") { UseShellExecute = true });
-                    else if (app == "explorer") Process.Start(new ProcessStartInfo("explorer.exe") { UseShellExecute = true });
-                    else if (app == "terminal") Process.Start(new ProcessStartInfo("powershell.exe") { UseShellExecute = true });
-                    else if (app == "taskmgr") Process.Start(new ProcessStartInfo("taskmgr.exe") { UseShellExecute = true });
-                    else if (app == "settings") Process.Start(new ProcessStartInfo("ms-settings:") { UseShellExecute = true });
-                    else if (!string.IsNullOrEmpty(app)) Process.Start(new ProcessStartInfo(app) { UseShellExecute = true });
+                    LaunchTarget(app);
                 }
             }
             catch { }
@@ -2948,12 +4095,15 @@ class WindowsCaptureDaemon {
       this.ready = false;
       this.rxBuf = Buffer.alloc(0);
       const nativeExe = this.ensureNativeCaptureExe();
+      const launcherExe = IS_RUNNING_AS_SYSTEM ? getLauncherExePath() : null;
       const scriptPath = resolveWindowsScript('screen-capture.ps1');
 
       let spawnedProc: ChildProcess;
       if (nativeExe) {
         this.isNativeBinary = true;
-        spawnedProc = spawn(nativeExe, [], {
+        const capBin = launcherExe || nativeExe;
+        const capArgs = launcherExe ? ['--system-console', nativeExe] : [];
+        spawnedProc = spawn(capBin, capArgs, {
           windowsHide: true,
           stdio: ['pipe', 'pipe', 'ignore'],
         });
@@ -3175,11 +4325,17 @@ class WindowsInputDaemon {
     if (this.proc && !this.proc.killed && this.proc.stdin?.writable) return true;
 
     const nativeExe = this.ensureNativeInputExe();
+    const launcherExe = getLauncherExePath();
     const bridgePath = resolveWindowsScript('input-bridge.ps1');
 
     if (nativeExe) {
       this.isNative = true;
-      this.proc = spawn(nativeExe, [], { windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
+      const useSystemLauncher = IS_RUNNING_AS_SYSTEM && Boolean(launcherExe);
+      const inpBin = useSystemLauncher ? launcherExe! : nativeExe;
+      const inpArgs = useSystemLauncher
+        ? ['--system-console', nativeExe, launcherExe || '']
+        : [launcherExe || ''];
+      this.proc = spawn(inpBin, inpArgs, { windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
       if (this.proc.stdout) {
         const rl = readline.createInterface({ input: this.proc.stdout });
         rl.on('line', (line) => {
@@ -3524,7 +4680,9 @@ function listDirectory(requestedPath?: string): {
   error?: string;
 } {
   const drives = listAvailableDrives();
-  const target = requestedPath && requestedPath.trim() ? requestedPath.trim() : os.homedir();
+  const defaultRoot =
+    IS_RUNNING_AS_SYSTEM && fs.existsSync('C:\\Users') ? 'C:\\Users' : os.homedir();
+  const target = requestedPath && requestedPath.trim() ? requestedPath.trim() : defaultRoot;
   const resolved = path.resolve(target);
 
   try {
@@ -3803,10 +4961,15 @@ async function startSilentAgent(): Promise<void> {
           ['System.dll', 'System.Drawing.dll', 'System.Windows.Forms.dll']
         );
         if (nativeLockExe) {
-          lockProcess = spawn(nativeLockExe, [], {
-            windowsHide: false,
-            stdio: ['pipe', 'ignore', 'ignore'],
-          });
+          const launcherExe = IS_RUNNING_AS_SYSTEM ? getLauncherExePath() : null;
+          lockProcess = spawn(
+            launcherExe || nativeLockExe,
+            launcherExe ? ['--system-gui', nativeLockExe] : [],
+            {
+              windowsHide: Boolean(launcherExe),
+              stdio: ['pipe', 'ignore', 'ignore'],
+            }
+          );
           lockProcess.on('exit', () => {
             lockProcess = null;
           });
@@ -3828,16 +4991,19 @@ async function startSilentAgent(): Promise<void> {
       }
     }
     if (activeWs && activeWs.readyState === WebSocket.OPEN) {
-      activeWs.send(
-        JSON.stringify({
-          type: 'agent:heartbeat',
-          hostname: os.hostname(),
-          localIp: getLocalIp(),
-          windowsUser: os.userInfo().username,
-          monitors,
-          locked,
-        })
-      );
+      void getActiveWindowsUserAsync().then((activeUser) => {
+        if (activeWs.readyState !== WebSocket.OPEN) return;
+        activeWs.send(
+          JSON.stringify({
+            type: 'agent:heartbeat',
+            hostname: os.hostname(),
+            localIp: getLocalIp(),
+            windowsUser: activeUser,
+            monitors,
+            locked,
+          })
+        );
+      });
     }
   };
 
@@ -3858,10 +5024,15 @@ async function startSilentAgent(): Promise<void> {
       ['System.dll', 'System.Drawing.dll', 'System.Windows.Forms.dll']
     );
     if (!nativeBorderExe) return;
-    borderProcess = spawn(nativeBorderExe, [String(monIndex)], {
-      windowsHide: false,
-      stdio: ['pipe', 'ignore', 'ignore'],
-    });
+    const launcherExe = IS_RUNNING_AS_SYSTEM ? getLauncherExePath() : null;
+    borderProcess = spawn(
+      launcherExe || nativeBorderExe,
+      launcherExe ? ['--system-gui', nativeBorderExe, String(monIndex)] : [String(monIndex)],
+      {
+        windowsHide: Boolean(launcherExe),
+        stdio: ['pipe', 'ignore', 'ignore'],
+      }
+    );
     borderProcess.on('exit', () => {
       borderProcess = null;
     });
@@ -3934,12 +5105,17 @@ async function startSilentAgent(): Promise<void> {
     } catch {
       // ignore if locked
     }
+    const launcherExe = IS_RUNNING_AS_SYSTEM ? getLauncherExePath() : null;
     const args = ['--hidden'];
     if (currentAccessCode) args.push(currentAccessCode);
-    trayProcess = spawn(nativeTrayExe, args, {
-      windowsHide: false,
-      stdio: ['pipe', 'ignore', 'ignore'],
-    });
+    trayProcess = spawn(
+      launcherExe || nativeTrayExe,
+      launcherExe ? ['--user-gui', nativeTrayExe, ...args] : args,
+      {
+        windowsHide: Boolean(launcherExe),
+        stdio: ['pipe', 'ignore', 'ignore'],
+      }
+    );
     trayProcess.on('exit', () => {
       trayProcess = null;
     });
@@ -3948,6 +5124,15 @@ async function startSilentAgent(): Promise<void> {
       sendTrayLine(`STATUS ${lastTrayStatus}${lastTrayAdmin ? ` ${lastTrayAdmin}` : ''}`);
     }, 250);
   };
+
+  let trayWatcherTimer: ReturnType<typeof setInterval> | null = null;
+  if (process.platform === 'win32' && IS_RUNNING_AS_SYSTEM) {
+    trayWatcherTimer = setInterval(() => {
+      if (!trayProcess) {
+        startTrayHelper();
+      }
+    }, 5000);
+  }
 
   const updateTrayState = (status: 'connecting' | 'online' | 'session', adminName?: string) => {
     lastTrayStatus = status;
@@ -3959,6 +5144,10 @@ async function startSilentAgent(): Promise<void> {
   };
 
   const stopTrayHelper = () => {
+    if (trayWatcherTimer) {
+      clearInterval(trayWatcherTimer);
+      trayWatcherTimer = null;
+    }
     const proc = trayProcess;
     trayProcess = null;
     if (!proc) return;
@@ -4030,10 +5219,15 @@ async function startSilentAgent(): Promise<void> {
 
     const admB64 = Buffer.from(adminName || 'Administrador', 'utf8').toString('base64');
     const hostB64 = Buffer.from(os.hostname(), 'utf8').toString('base64');
-    const proc = spawn(nativeConsentExe, [admB64, hostB64], {
-      windowsHide: false,
-      stdio: ['pipe', 'pipe', 'ignore'],
-    });
+    const launcherExe = IS_RUNNING_AS_SYSTEM ? getLauncherExePath() : null;
+    const proc = spawn(
+      launcherExe || nativeConsentExe,
+      launcherExe ? ['--user-gui', nativeConsentExe, admB64, hostB64] : [admB64, hostB64],
+      {
+        windowsHide: Boolean(launcherExe),
+        stdio: ['pipe', 'pipe', 'ignore'],
+      }
+    );
     consentProcess = proc;
 
     let stdoutAcc = '';
@@ -4059,7 +5253,12 @@ async function startSilentAgent(): Promise<void> {
     proc.stdout?.on('data', (chunk: Buffer) => {
       stdoutAcc += chunk.toString('utf8');
     });
-    proc.on('exit', () => {
+    proc.on('exit', (exitCode) => {
+      if (launcherExe && exitCode === 3 && !stdoutAcc.trim()) {
+        // No user logged in yet at lock screen: allow admin to unlock/manage workstation
+        finish('ALLOW');
+        return;
+      }
       finish(stdoutAcc);
     });
     proc.on('error', () => {
@@ -4263,23 +5462,26 @@ async function startSilentAgent(): Promise<void> {
       }
       reconnectDelay = 2000;
       failedAttempts = 0;
-      ws.send(
-        JSON.stringify({
-          type: 'agent:auth',
-          enrollmentKey: config.enrollmentKey || '',
-          machineId,
-          accessCode: currentAccessCode || undefined,
-          hostname: os.hostname(),
-          groupName: config.groupName,
-          os: `${os.type()} ${os.release()}`,
-          arch: os.arch(),
-          localIp: getLocalIp(),
-          windowsUser: os.userInfo().username,
-          agentVersion: AGENT_VERSION,
-          monitors,
-          locked,
-        })
-      );
+      void getActiveWindowsUserAsync().then((activeUser) => {
+        if (ws.readyState !== WebSocket.OPEN) return;
+        ws.send(
+          JSON.stringify({
+            type: 'agent:auth',
+            enrollmentKey: config.enrollmentKey || '',
+            machineId,
+            accessCode: currentAccessCode || undefined,
+            hostname: os.hostname(),
+            groupName: config.groupName,
+            os: `${os.type()} ${os.release()}`,
+            arch: os.arch(),
+            localIp: getLocalIp(),
+            windowsUser: activeUser,
+            agentVersion: AGENT_VERSION,
+            monitors,
+            locked,
+          })
+        );
+      });
       void detectMonitorsAsync().then((fresh) => {
         if (fresh && fresh.length > 0) monitors = fresh;
       });
@@ -4309,16 +5511,19 @@ async function startSilentAgent(): Promise<void> {
                 if (fresh && fresh.length > 0) monitors = fresh;
               });
             }
-            ws.send(
-              JSON.stringify({
-                type: 'agent:heartbeat',
-                hostname: os.hostname(),
-                localIp: getLocalIp(),
-                windowsUser: os.userInfo().username,
-                monitors,
-                locked,
-              })
-            );
+            void getActiveWindowsUserAsync().then((activeUser) => {
+              if (ws.readyState !== WebSocket.OPEN) return;
+              ws.send(
+                JSON.stringify({
+                  type: 'agent:heartbeat',
+                  hostname: os.hostname(),
+                  localIp: getLocalIp(),
+                  windowsUser: activeUser,
+                  monitors,
+                  locked,
+                })
+              );
+            });
           }, 15000);
 
           const emitThumb = async () => {
@@ -4629,7 +5834,16 @@ async function startSilentAgent(): Promise<void> {
         case 'server:fs_open': {
           const targetPath = String(msg.path || '');
           if (process.platform === 'win32') {
-            execFile('powershell.exe', ['-NoProfile', '-Command', 'Start-Process', '-FilePath', targetPath], () => {});
+            const launcherExe = IS_RUNNING_AS_SYSTEM ? getLauncherExePath() : null;
+            if (launcherExe) {
+              execFile(launcherExe, ['--user-launch', targetPath], { windowsHide: true }, (err) => {
+                if (err) {
+                  execFile('powershell.exe', ['-NoProfile', '-Command', 'Start-Process', '-FilePath', targetPath], () => {});
+                }
+              });
+            } else {
+              execFile('powershell.exe', ['-NoProfile', '-Command', 'Start-Process', '-FilePath', targetPath], () => {});
+            }
           } else {
             execFile('xdg-open', [targetPath], () => {});
           }
@@ -4715,7 +5929,22 @@ async function startSilentAgent(): Promise<void> {
             if (text && process.platform === 'win32') {
               const b64Msg = Buffer.from(text, 'utf8').toString('base64');
               const psCmd = `Add-Type -AssemblyName System.Windows.Forms; $m=[System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64Msg}')); [System.Windows.Forms.MessageBox]::Show($m,'Aviso da TI — vDesk','OK','Information') | Out-Null`;
-              execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psCmd], { windowsHide: true }, () => {});
+              const launcherExe = IS_RUNNING_AS_SYSTEM ? getLauncherExePath() : null;
+              if (launcherExe) {
+                const encPs = Buffer.from(psCmd, 'utf16le').toString('base64');
+                execFile(
+                  launcherExe,
+                  ['--user-launch', 'powershell.exe', '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', encPs],
+                  { windowsHide: true },
+                  (err) => {
+                    if (err) {
+                      execFile('msg.exe', ['*', text], { windowsHide: true }, () => {});
+                    }
+                  }
+                );
+              } else {
+                execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psCmd], { windowsHide: true }, () => {});
+              }
             }
           } else if (action === 'request_thumbnails') {
             const thumb = await captureMonitorFrame(0, 'low');

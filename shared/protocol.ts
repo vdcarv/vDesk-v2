@@ -78,6 +78,7 @@ export type QualityPreset = 'low' | 'balanced' | 'high';
 export type SpecialKeyCombo =
   | 'ctrl_alt_del'
   | 'win_l'
+  | 'switch_user'
   | 'alt_tab'
   | 'alt_f4'
   | 'win_key'
